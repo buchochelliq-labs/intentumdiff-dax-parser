@@ -508,6 +508,12 @@ mod tests {
         ],
         grammar_id: "dax",
         language_ids: ["dax", "m"],
+        samples: [
+            &DaxParser::example("dax".to_string()).old,
+            &DaxParser::example("dax".to_string()).new,
+        ],
+        exported_grammar_id: DaxParser::grammar_id,
+        exported_language_ids: DaxParser::language_ids,
     }
 
     const DAX_SAMPLE: &str = "DEFINE\n\
