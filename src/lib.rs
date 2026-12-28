@@ -183,7 +183,7 @@ struct DaxDefinition {
 }
 
 fn expression_after_equals(text: &str) -> String {
-    text.find('=')
+    equals_after_name(text)
         .map(|idx| text[idx + 1..].trim().to_string())
         .unwrap_or_default()
 }
@@ -313,16 +313,127 @@ fn start_dax_definition(
     }
 }
 
+/// What a line leaves open for the next one.
+#[derive(Default)]
+struct Open {
+    comment: bool,
+    string: bool,
+    brackets: i32,
+}
+
+/// Stands for each byte of a comment, so that the offsets in a line stay as they are.
+const COMMENT: char = '\0';
+
+/// The line with its comments replaced by `COMMENT`. Text, a table and a column are quoted, `"a"`,
+/// `'Sales'`, `[Total (net)]`, and only text goes over lines.
+fn mask_comments(line: &str, open: &mut Open) -> String {
+    let mut code = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        let (len, is_comment) = if open.comment {
+            let end = rest.find("*/").map(|end| end + 2);
+            open.comment = end.is_none();
+            (end.unwrap_or(rest.len()), true)
+        } else if open.string {
+            let end = rest.find('"').map(|end| end + 1);
+            open.string = end.is_none();
+            (end.unwrap_or(rest.len()), false)
+        } else if rest.starts_with("//") || rest.starts_with("--") {
+            (rest.len(), true)
+        } else if rest.starts_with("/*") {
+            open.comment = true;
+            (2, true)
+        } else {
+            match first {
+                '(' | '{' => open.brackets += 1,
+                ')' | '}' => open.brackets -= 1,
+                '"' => open.string = true,
+                _ => {}
+            }
+            let close = match first {
+                '\'' => Some('\''),
+                '[' => Some(']'),
+                _ => None,
+            };
+            let quoted = close.and_then(|close| Some(rest[1..].find(close)? + 2));
+            (quoted.unwrap_or(first.len_utf8()), false)
+        };
+        if is_comment {
+            code.extend(std::iter::repeat_n(COMMENT, len));
+        } else {
+            code.push_str(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    code
+}
+
+/// The code without its comments, for a label.
+fn without_comments(code: &str) -> String {
+    let parts = code.split(COMMENT).map(str::trim).filter(|part| !part.is_empty());
+    if code.contains(COMMENT) { parts.collect::<Vec<_>>().join(" ") } else { code.trim().to_string() }
+}
+
+/// The offset of the `=` after a name. A name in brackets may hold one.
+fn equals_after_name(code: &str) -> Option<usize> {
+    let column = code.find('[').filter(|open| !code[..*open].contains('='));
+    let named = column.and_then(|open| Some(open + code[open..].find(']')? + 1)).unwrap_or(0);
+    Some(named + code[named..].find('=')?)
+}
+
+/// `Total Sales = SUM(...)`: a formula as Power BI shows it, with no `MEASURE` before it. Also
+/// `[Total Sales] = ...`, `Sales[Total Sales] = ...` and `Total Sales := ...`.
+fn start_formula(code: &str, lineno: u32) -> Option<DaxDefinition> {
+    let equals = equals_after_name(code)?;
+    let name = code[..equals].trim_end().trim_end_matches(':').trim_end();
+    let is_column = name.ends_with(']') && name.matches('[').count() == 1;
+    let plain = |name: &str| {
+        !name.is_empty()
+            && !name.contains(['"', '[', ']', ',', ';', '<', '>', '=', '&', '|', '+', '*', '/', '{', '}'])
+            && !name.starts_with(['-', '(', ')'])
+            && name.matches('(').count() == name.matches(')').count()
+    };
+    let label = if is_column {
+        let table = name[..name.find('[')?].trim();
+        if !table.is_empty() && !plain(table) {
+            return None;
+        }
+        extract_bracket_name(name)
+    } else if plain(name) {
+        name.trim_matches('\'').to_string()
+    } else {
+        return None;
+    };
+    let expression = code[equals + 1..].trim().to_string();
+    Some(DaxDefinition {
+        node_type: "measure",
+        expression_type: "measure_expression",
+        label,
+        start: lineno,
+        end: lineno,
+        expression_start: lineno,
+        expression_lines: if expression.is_empty() { vec![] } else { vec![expression] },
+    })
+}
+
+/// Whether an expression goes on after `code`.
+fn is_open(code: &str) -> bool {
+    code.ends_with(['=', ',', '+', '-', '*', '/', '&', '|', '<', '>', '^'])
+        || code
+            .rsplit(|c: char| !c.is_alphanumeric())
+            .next()
+            .is_some_and(|word| ["RETURN", "NOT", "IN"].contains(&word.to_uppercase().as_str()))
+}
+
 fn push_dax_definition(
     children: &mut Vec<SemanticNode>,
     counter: &mut usize,
     definition: DaxDefinition,
-    source: &str,
+    lines: &[String],
 ) {
     let id = format!("0.{}", counter);
     *counter += 1;
-    let lines: Vec<&str> = source.lines().collect();
-    let declaration_line = lines[definition.start as usize];
+    let declaration_line = &lines[definition.start as usize];
     let opening_start = declaration_line.len() - declaration_line.trim_start().len();
     let expression = definition.expression_lines.join("\n").trim().to_string();
     let expression_children = if expression.is_empty() {
@@ -330,11 +441,17 @@ fn push_dax_definition(
     } else {
         // The semantic label is trimmed, but its Rust SourceSpan must start at
         // the real expression bytes, not at the declaration keyword (#9).
-        let expression_line = lines[definition.expression_start as usize];
-        let first_expression = expression.split('\n').next().unwrap_or("");
-        let expression_col = expression_line.find(first_expression).unwrap_or(
-            expression_line.len() - expression_line.trim_start().len(),
-        );
+        let expression_line = &lines[definition.expression_start as usize];
+        // On the line of the declaration, it stands after the `=` or after `EVALUATE`.
+        let from = if definition.expression_start != definition.start {
+            0
+        } else if definition.node_type == "evaluate" {
+            expression_line.to_ascii_uppercase().find("EVALUATE").map_or(0, |at| at + 8)
+        } else {
+            equals_after_name(expression_line).map_or(0, |at| at + 1)
+        };
+        let after = &expression_line[from..];
+        let expression_col = from + after.len() - after.trim_start().len();
         let mut expression_node = leaf_at(
             &format!("{}.0", id),
             definition.expression_type,
@@ -370,13 +487,47 @@ pub(crate) fn parse_dax(source: &str) -> String {
     let mut counter: usize = 0;
     let mut eval_counter: usize = 0;
     let total_lines = source.lines().count().saturating_sub(1) as u32;
+    // The code, with a space for each byte of a comment.
+    let mut lines: Vec<String> = Vec::new();
     let mut active: Option<DaxDefinition> = None;
+    let mut open = Open::default();
+    // The indentation of the formulas, in a document that is written as formulas.
+    let mut formulas: Option<usize> = None;
+    let mut previous_code = String::new();
 
     for (idx, line) in source.lines().enumerate() {
         let lineno = idx as u32;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") {
+        let in_text = open.string;
+        let outside = open.brackets <= 0;
+        let masked = mask_comments(line, &mut open);
+        let code = without_comments(&masked);
+        let trimmed = code.as_str();
+        lines.push(masked.replace(COMMENT, " "));
+        if code.is_empty() {
             continue;
+        }
+        let goes_on = is_open(&std::mem::replace(&mut previous_code, code.clone()));
+
+        // Power BI names a new formula `Measure`, `Column` or `Table`, so this comes before the
+        // keywords. A comparison in an expression, `a = b`, is not a formula.
+        let indent = line.len() - line.trim_start().len();
+        let word = code.split(['=', ':']).next().unwrap_or("").trim().to_uppercase();
+        let named_as_keyword = ["MEASURE", "COLUMN", "TABLE", "VAR"].contains(&word.as_str());
+        let keyword = ["DEFINE", "MEASURE", "COLUMN", "TABLE", "VAR", "EVALUATE", "RETURN", "ORDER"]
+            .contains(&code.split_whitespace().next().unwrap_or("").to_uppercase().as_str());
+        let may_start = match formulas {
+            _ if in_text => false,
+            Some(at) => outside && !goes_on && indent <= at,
+            None => active.is_none(),
+        };
+        if may_start && (named_as_keyword || !keyword) {
+            if let Some(definition) = start_formula(&code, lineno) {
+                if let Some(previous) = active.replace(definition) {
+                    push_dax_definition(&mut children, &mut counter, previous, &lines);
+                }
+                formulas = Some(indent);
+                continue;
+            }
         }
 
         let upper = trimmed.to_uppercase();
@@ -385,13 +536,16 @@ pub(crate) fn parse_dax(source: &str) -> String {
             continue;
         }
 
-        if words[0] == "DEFINE" && words.len() == 1 {
+        if words[0] == "DEFINE" && words.len() == 1 && !in_text {
             continue;
         }
 
-        if let Some(definition) = start_dax_definition(trimmed, &upper, lineno, &mut eval_counter) {
+        let definition = (!in_text)
+            .then(|| start_dax_definition(trimmed, &upper, lineno, &mut eval_counter))
+            .flatten();
+        if let Some(definition) = definition {
             if let Some(previous) = active.take() {
-                push_dax_definition(&mut children, &mut counter, previous, source);
+                push_dax_definition(&mut children, &mut counter, previous, &lines);
             }
             active = Some(definition);
             continue;
@@ -407,7 +561,7 @@ pub(crate) fn parse_dax(source: &str) -> String {
     }
 
     if let Some(definition) = active.take() {
-        push_dax_definition(&mut children, &mut counter, definition, source);
+        push_dax_definition(&mut children, &mut counter, definition, &lines);
     }
 
     let mut root = SemanticNodeBuilder::new(
@@ -1094,6 +1248,89 @@ mod tests {
                     "let a = 1 in f(a)\nlet b = 2 in b\n", "let a = 1 in let c = 3 in c\nlet b = 2 in b\n"] {
             let t = m_tree(two);
             assert_eq!(t["children"].as_array().unwrap().len(), 2, "{two:?}: {t}");
+        }
+    }
+
+    /// (label, expression) of each measure.
+    fn formulas(source: &str) -> Vec<(String, String)> {
+        let tree: serde_json::Value = serde_json::from_str(&parse_dax(source)).unwrap();
+        assert_children_within_parents(source, &tree);
+        let text = |node: &serde_json::Value| node["label"].as_str().unwrap().to_string();
+        nodes(&tree, "measure")
+            .into_iter()
+            .map(|node| {
+                let expression = &node["children"][0];
+                (text(node), if expression.is_null() { String::new() } else { text(expression) })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_formula_without_a_keyword_is_a_measure() {
+        for (source, label, expression) in [
+            ("Total Sales = SUM(Sales[Amount])\n", "Total Sales", "SUM(Sales[Amount])"),
+            ("Total Sales := SUM(Sales[Amount])\n", "Total Sales", "SUM(Sales[Amount])"),
+            ("[Total Sales] = 1", "Total Sales", "1"),
+            ("'My Sales'[Total] = 1", "My Sales[Total]", "1"),
+            ("Growth % (YoY) =\n    DIVIDE(1, 2)\n", "Growth % (YoY)", "DIVIDE(1, 2)"),
+            ("// note\nA = 1\n", "A", "1"),
+            ("/* a = 1\n b */\nA = 1\n", "A", "1"),
+            ("[a = b] = 1", "a = b", "1"),
+            ("Umsatz für Köln = 1", "Umsatz für Köln", "1"),
+            // The names that Power BI gives a new formula.
+            ("Measure = SUM(Sales[Amount])", "Measure", "SUM(Sales[Amount])"),
+            ("Column = Sales[Amount] * 2", "Column", "Sales[Amount] * 2"),
+            ("Table = CALENDARAUTO()", "Table", "CALENDARAUTO()"),
+        ] {
+            assert_eq!(formulas(source), [(label.to_string(), expression.to_string())], "{source}");
+        }
+    }
+
+    #[test]
+    fn several_formulas_are_told_from_comparisons() {
+        let source = "A =\nIF(\nx = 1,\n2\n)\n\nB = 2\nC =\n    a\n    = b\nD := 4\n";
+        let names: Vec<_> = formulas(source).into_iter().map(|formula| formula.0).collect();
+        assert_eq!(names, ["A", "B", "C", "D"]);
+        // The last one is what the measure returns.
+        assert_eq!(formulas("A =\nVAR x = 1\nRETURN\nx = 1\n").len(), 1);
+        assert_eq!(formulas("A =\n1 +\nx = 1\n").len(), 1);
+    }
+
+    #[test]
+    fn a_query_has_no_formulas() {
+        for source in ["EVALUATE\nFILTER(T, T[a] = 1)\n", "EVALUATE T\nORDER BY T[a]\n", "\"a = b\"", "= 1", "1, a = 2"] {
+            assert_eq!(formulas(source), [], "{source}");
+        }
+    }
+
+    #[test]
+    fn a_block_comment_is_not_part_of_an_expression() {
+        let one = "MEASURE T[A] =\n    1\n    /* one\n       two */\n    + 2\n";
+        assert_eq!(formulas(one), [("T[A]".to_string(), "1\n+ 2".to_string())]);
+    }
+
+    #[test]
+    fn a_comment_marker_in_text_over_lines_is_text() {
+        let source = "MEASURE T[A] = \"first\n/*\nMEASURE x = 1\nlast\"\nMEASURE T[B] = 2\n";
+        let expected = [("T[A]", "\"first\n/*\nMEASURE x = 1\nlast\""), ("T[B]", "2")];
+        assert_eq!(formulas(source), expected.map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(formulas("A = \"x\nB = 2\"\nC = 3\n").len(), 2);
+    }
+
+    #[test]
+    fn an_expression_is_placed_at_its_code_and_a_comment_is_not_in_it() {
+        for (source, label, text) in [
+            ("A = 1 // 1 + 2", "1", "1"),
+            ("A1 = 1", "1", "1"),
+            ("MEASURE T[1] = 1 -- one", "1", "1"),
+            ("MEASURE T[a = 1] = 1", "1", "1"),
+            ("A = /* 2 */ 2", "2", "2"),
+            ("A = 1 /* é */ + 2", "1 + 2", "1 /* é */ + 2"),
+            ("A = // note\n    3 // three\n", "3", "3"),
+        ] {
+            let tree: serde_json::Value = serde_json::from_str(&parse_dax(source)).unwrap();
+            let node = nodes(&tree, "measure_expression")[0];
+            assert_eq!((node["label"].as_str().unwrap(), span_text(source, node)), (label, text), "{source}");
         }
     }
 }
