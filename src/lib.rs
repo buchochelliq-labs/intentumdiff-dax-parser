@@ -183,7 +183,7 @@ struct DaxDefinition {
 }
 
 fn expression_after_equals(text: &str) -> String {
-    text.find('=')
+    equals_after_name(text)
         .map(|idx| text[idx + 1..].trim().to_string())
         .unwrap_or_default()
 }
@@ -313,54 +313,78 @@ fn start_dax_definition(
     }
 }
 
-/// The code of a line, without its comments. `comment` is whether a `/*` is open, and `depth`
-/// counts the brackets that are.
-fn code_of_line(line: &str, comment: &mut bool, depth: &mut i32) -> String {
-    let mut code = String::new();
+/// What a line leaves open for the next one.
+#[derive(Default)]
+struct Open {
+    comment: bool,
+    string: bool,
+    brackets: i32,
+}
+
+/// Stands for each byte of a comment, so that the offsets in a line stay as they are.
+const COMMENT: char = '\0';
+
+/// The line with its comments replaced by `COMMENT`. Text, a table and a column are quoted, `"a"`,
+/// `'Sales'`, `[Total (net)]`, and only text goes over lines.
+fn mask_comments(line: &str, open: &mut Open) -> String {
+    let mut code = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(first) = rest.chars().next() {
-        if *comment {
-            let Some(end) = rest.find("*/") else { break };
-            *comment = false;
-            rest = &rest[end + 2..];
-            continue;
-        }
-        if rest.starts_with("//") || rest.starts_with("--") {
-            break;
-        }
-        if rest.starts_with("/*") {
-            *comment = true;
-            rest = &rest[2..];
-            continue;
-        }
-        // Text, a table and a column are quoted: `"a"`, `'Sales'`, `[Total (net)]`.
-        let close = match first {
-            '"' => Some('"'),
-            '\'' => Some('\''),
-            '[' => Some(']'),
-            _ => None,
+        let (len, is_comment) = if open.comment {
+            let end = rest.find("*/").map(|end| end + 2);
+            open.comment = end.is_none();
+            (end.unwrap_or(rest.len()), true)
+        } else if open.string {
+            let end = rest.find('"').map(|end| end + 1);
+            open.string = end.is_none();
+            (end.unwrap_or(rest.len()), false)
+        } else if rest.starts_with("//") || rest.starts_with("--") {
+            (rest.len(), true)
+        } else if rest.starts_with("/*") {
+            open.comment = true;
+            (2, true)
+        } else {
+            match first {
+                '(' | '{' => open.brackets += 1,
+                ')' | '}' => open.brackets -= 1,
+                '"' => open.string = true,
+                _ => {}
+            }
+            let close = match first {
+                '\'' => Some('\''),
+                '[' => Some(']'),
+                _ => None,
+            };
+            let quoted = close.and_then(|close| Some(rest[1..].find(close)? + 2));
+            (quoted.unwrap_or(first.len_utf8()), false)
         };
-        let len = close
-            .and_then(|close| rest[1..].find(close).map(|end| end + 2))
-            .unwrap_or(first.len_utf8());
-        match first {
-            '(' | '{' => *depth += 1,
-            ')' | '}' => *depth -= 1,
-            _ => {}
+        if is_comment {
+            code.extend(std::iter::repeat_n(COMMENT, len));
+        } else {
+            code.push_str(&rest[..len]);
         }
-        code.push_str(&rest[..len]);
         rest = &rest[len..];
     }
-    code.trim().to_string()
+    code
+}
+
+/// The code without its comments, for a label.
+fn without_comments(code: &str) -> String {
+    let parts = code.split(COMMENT).map(str::trim).filter(|part| !part.is_empty());
+    if code.contains(COMMENT) { parts.collect::<Vec<_>>().join(" ") } else { code.trim().to_string() }
+}
+
+/// The offset of the `=` after a name. A name in brackets may hold one.
+fn equals_after_name(code: &str) -> Option<usize> {
+    let column = code.find('[').filter(|open| !code[..*open].contains('='));
+    let named = column.and_then(|open| Some(open + code[open..].find(']')? + 1)).unwrap_or(0);
+    Some(named + code[named..].find('=')?)
 }
 
 /// `Total Sales = SUM(...)`: a formula as Power BI shows it, with no `MEASURE` before it. Also
 /// `[Total Sales] = ...`, `Sales[Total Sales] = ...` and `Total Sales := ...`.
-fn start_formula(code: &str, trimmed: &str, lineno: u32) -> Option<DaxDefinition> {
-    // The `=` after the column, because a name in brackets may hold one.
-    let column = code.find('[').filter(|open| !code[..*open].contains('='));
-    let named = column.and_then(|open| Some(open + code[open..].find(']')? + 1)).unwrap_or(0);
-    let equals = named + code[named..].find('=')?;
+fn start_formula(code: &str, lineno: u32) -> Option<DaxDefinition> {
+    let equals = equals_after_name(code)?;
     let name = code[..equals].trim_end().trim_end_matches(':').trim_end();
     let is_column = name.ends_with(']') && name.matches('[').count() == 1;
     let plain = |name: &str| {
@@ -380,9 +404,7 @@ fn start_formula(code: &str, trimmed: &str, lineno: u32) -> Option<DaxDefinition
     } else {
         return None;
     };
-    // A comment may stand before or in the name.
-    let expression = code[equals + 1..].trim();
-    let expression = trimmed.rfind(expression).map_or(expression, |at| &trimmed[at..]);
+    let expression = code[equals + 1..].trim().to_string();
     Some(DaxDefinition {
         node_type: "measure",
         expression_type: "measure_expression",
@@ -390,11 +412,7 @@ fn start_formula(code: &str, trimmed: &str, lineno: u32) -> Option<DaxDefinition
         start: lineno,
         end: lineno,
         expression_start: lineno,
-        expression_lines: if code[equals + 1..].trim().is_empty() {
-            vec![]
-        } else {
-            vec![expression.to_string()]
-        },
+        expression_lines: if expression.is_empty() { vec![] } else { vec![expression] },
     })
 }
 
@@ -411,11 +429,11 @@ fn push_dax_definition(
     children: &mut Vec<SemanticNode>,
     counter: &mut usize,
     definition: DaxDefinition,
-    lines: &[&str],
+    lines: &[String],
 ) {
     let id = format!("0.{}", counter);
     *counter += 1;
-    let declaration_line = lines[definition.start as usize];
+    let declaration_line = &lines[definition.start as usize];
     let opening_start = declaration_line.len() - declaration_line.trim_start().len();
     let expression = definition.expression_lines.join("\n").trim().to_string();
     let expression_children = if expression.is_empty() {
@@ -423,11 +441,17 @@ fn push_dax_definition(
     } else {
         // The semantic label is trimmed, but its Rust SourceSpan must start at
         // the real expression bytes, not at the declaration keyword (#9).
-        let expression_line = lines[definition.expression_start as usize];
-        let first_expression = expression.split('\n').next().unwrap_or("");
-        let expression_col = expression_line.find(first_expression).unwrap_or(
-            expression_line.len() - expression_line.trim_start().len(),
-        );
+        let expression_line = &lines[definition.expression_start as usize];
+        // On the line of the declaration, it stands after the `=` or after `EVALUATE`.
+        let from = if definition.expression_start != definition.start {
+            0
+        } else if definition.node_type == "evaluate" {
+            expression_line.to_ascii_uppercase().find("EVALUATE").map_or(0, |at| at + 8)
+        } else {
+            equals_after_name(expression_line).map_or(0, |at| at + 1)
+        };
+        let after = &expression_line[from..];
+        let expression_col = from + after.len() - after.trim_start().len();
         let mut expression_node = leaf_at(
             &format!("{}.0", id),
             definition.expression_type,
@@ -463,18 +487,22 @@ pub(crate) fn parse_dax(source: &str) -> String {
     let mut counter: usize = 0;
     let mut eval_counter: usize = 0;
     let total_lines = source.lines().count().saturating_sub(1) as u32;
-    let lines: Vec<&str> = source.lines().collect();
+    // The code, with a space for each byte of a comment.
+    let mut lines: Vec<String> = Vec::new();
     let mut active: Option<DaxDefinition> = None;
-    let (mut comment, mut depth) = (false, 0);
+    let mut open = Open::default();
     // The indentation of the formulas, in a document that is written as formulas.
     let mut formulas: Option<usize> = None;
     let mut previous_code = String::new();
 
     for (idx, line) in source.lines().enumerate() {
         let lineno = idx as u32;
-        let trimmed = line.trim();
-        let outside = depth <= 0;
-        let code = code_of_line(line, &mut comment, &mut depth);
+        let in_text = open.string;
+        let outside = open.brackets <= 0;
+        let masked = mask_comments(line, &mut open);
+        let code = without_comments(&masked);
+        let trimmed = code.as_str();
+        lines.push(masked.replace(COMMENT, " "));
         if code.is_empty() {
             continue;
         }
@@ -488,11 +516,12 @@ pub(crate) fn parse_dax(source: &str) -> String {
         let keyword = ["DEFINE", "MEASURE", "COLUMN", "TABLE", "VAR", "EVALUATE", "RETURN", "ORDER"]
             .contains(&code.split_whitespace().next().unwrap_or("").to_uppercase().as_str());
         let may_start = match formulas {
+            _ if in_text => false,
             Some(at) => outside && !goes_on && indent <= at,
             None => active.is_none(),
         };
         if may_start && (named_as_keyword || !keyword) {
-            if let Some(definition) = start_formula(&code, trimmed, lineno) {
+            if let Some(definition) = start_formula(&code, lineno) {
                 if let Some(previous) = active.replace(definition) {
                     push_dax_definition(&mut children, &mut counter, previous, &lines);
                 }
@@ -507,11 +536,14 @@ pub(crate) fn parse_dax(source: &str) -> String {
             continue;
         }
 
-        if words[0] == "DEFINE" && words.len() == 1 {
+        if words[0] == "DEFINE" && words.len() == 1 && !in_text {
             continue;
         }
 
-        if let Some(definition) = start_dax_definition(trimmed, &upper, lineno, &mut eval_counter) {
+        let definition = (!in_text)
+            .then(|| start_dax_definition(trimmed, &upper, lineno, &mut eval_counter))
+            .flatten();
+        if let Some(definition) = definition {
             if let Some(previous) = active.take() {
                 push_dax_definition(&mut children, &mut counter, previous, &lines);
             }
@@ -1275,5 +1307,30 @@ mod tests {
     fn a_block_comment_is_not_part_of_an_expression() {
         let one = "MEASURE T[A] =\n    1\n    /* one\n       two */\n    + 2\n";
         assert_eq!(formulas(one), [("T[A]".to_string(), "1\n+ 2".to_string())]);
+    }
+
+    #[test]
+    fn a_comment_marker_in_text_over_lines_is_text() {
+        let source = "MEASURE T[A] = \"first\n/*\nMEASURE x = 1\nlast\"\nMEASURE T[B] = 2\n";
+        let expected = [("T[A]", "\"first\n/*\nMEASURE x = 1\nlast\""), ("T[B]", "2")];
+        assert_eq!(formulas(source), expected.map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(formulas("A = \"x\nB = 2\"\nC = 3\n").len(), 2);
+    }
+
+    #[test]
+    fn an_expression_is_placed_at_its_code_and_a_comment_is_not_in_it() {
+        for (source, label, text) in [
+            ("A = 1 // 1 + 2", "1", "1"),
+            ("A1 = 1", "1", "1"),
+            ("MEASURE T[1] = 1 -- one", "1", "1"),
+            ("MEASURE T[a = 1] = 1", "1", "1"),
+            ("A = /* 2 */ 2", "2", "2"),
+            ("A = 1 /* é */ + 2", "1 + 2", "1 /* é */ + 2"),
+            ("A = // note\n    3 // three\n", "3", "3"),
+        ] {
+            let tree: serde_json::Value = serde_json::from_str(&parse_dax(source)).unwrap();
+            let node = nodes(&tree, "measure_expression")[0];
+            assert_eq!((node["label"].as_str().unwrap(), span_text(source, node)), (label, text), "{source}");
+        }
     }
 }
